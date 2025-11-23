@@ -14,19 +14,15 @@
 #endif
 #include <assert.h>
 #include <stdio.h>
-#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
 
 #include "queue.h"
+#include "tls.h"
 
 #ifdef __sun
 #include <atomic.h>
-#endif
-
-#ifdef TLS
-#include <openssl/ssl.h>
 #endif
 
 #define ITEMS_PER_ALLOC 64
@@ -38,7 +34,6 @@ enum conn_queue_item_modes {
     queue_timeout,    /* socket sfd timed out */
     queue_redispatch, /* return conn from side thread */
     queue_stop,       /* exit thread */
-    queue_return_io,  /* returning a pending IO object immediately */
 #ifdef PROXY
     queue_proxy_reload, /* signal proxy to reload worker VM */
 #endif
@@ -53,6 +48,8 @@ struct conn_queue_item {
     enum conn_queue_item_modes mode;
     conn *c;
     void    *ssl;
+    uint64_t conntag;
+    enum protocol bproto;
     io_pending_t *io; // IO when used for deferred IO handling.
     STAILQ_ENTRY(conn_queue_item) i_next;
 };
@@ -84,7 +81,7 @@ static pthread_mutex_t worker_hang_lock;
 static pthread_mutex_t *item_locks;
 /* size of the item lock hash table */
 static uint32_t item_lock_count;
-unsigned int item_lock_hashpower;
+static unsigned int item_lock_hashpower;
 #define hashsize(n) ((unsigned long int)1<<(n))
 #define hashmask(n) (hashsize(n)-1)
 
@@ -107,6 +104,7 @@ static CQ_ITEM *cqi_new(CQ *cq);
 static void cq_push(CQ *cq, CQ_ITEM *item);
 
 static void thread_libevent_process(evutil_socket_t fd, short which, void *arg);
+static void thread_libevent_ionotify(evutil_socket_t fd, short which, void *arg);
 
 /* item_lock() must be held for an item before any modifications to either its
  * associated hash bucket, or the structure itself.
@@ -159,7 +157,7 @@ void pause_threads(enum pause_thread_types type) {
 
     switch (type) {
         case PAUSE_ALL_THREADS:
-            slabs_rebalancer_pause();
+            slab_maintenance_pause(settings.slab_rebal);
             lru_maintainer_pause();
             lru_crawler_pause();
 #ifdef EXTSTORE
@@ -171,7 +169,7 @@ void pause_threads(enum pause_thread_types type) {
             pthread_mutex_lock(&worker_hang_lock);
             break;
         case RESUME_ALL_THREADS:
-            slabs_rebalancer_resume();
+            slab_maintenance_resume(settings.slab_rebal);
             lru_maintainer_resume();
             lru_crawler_resume();
 #ifdef EXTSTORE
@@ -241,7 +239,7 @@ void stop_threads(void) {
             fprintf(stderr, "stopped maintainer\n");
     }
     if (settings.slab_reassign) {
-        stop_slab_maintenance_thread();
+        stop_slab_maintenance_thread(settings.slab_rebal);
         if (settings.verbose > 0)
             fprintf(stderr, "stopped slab mover\n");
     }
@@ -339,13 +337,13 @@ static void notify_worker(LIBEVENT_THREAD *t, CQ_ITEM *item) {
     cq_push(t->ev_queue, item);
 #ifdef HAVE_EVENTFD
     uint64_t u = 1;
-    if (write(t->notify_event_fd, &u, sizeof(uint64_t)) != sizeof(uint64_t)) {
+    if (write(t->n.notify_event_fd, &u, sizeof(uint64_t)) != sizeof(uint64_t)) {
         perror("failed writing to worker eventfd");
         /* TODO: This is a fatal problem. Can it ever happen temporarily? */
     }
 #else
     char buf[1] = "c";
-    if (write(t->notify_send_fd, buf, 1) != 1) {
+    if (write(t->n.notify_send_fd, buf, 1) != 1) {
         perror("Failed writing to notify pipe");
         /* TODO: This is a fatal problem. Can it ever happen temporarily? */
     }
@@ -385,6 +383,8 @@ static void create_worker(void *(*func)(void *), void *arg) {
                 strerror(ret));
         exit(1);
     }
+
+    thread_setname(((LIBEVENT_THREAD*)arg)->thread_id, "mc-worker");
 }
 
 /*
@@ -396,6 +396,23 @@ void accept_new_conns(const bool do_accept) {
     pthread_mutex_unlock(&conn_lock);
 }
 /****************************** LIBEVENT THREADS *****************************/
+
+static void setup_thread_notify(LIBEVENT_THREAD *me, struct thread_notify *tn,
+        void(*cb)(int, short, void *)) {
+#ifdef HAVE_EVENTFD
+    event_set(&tn->notify_event, tn->notify_event_fd,
+              EV_READ | EV_PERSIST, cb, me);
+#else
+    event_set(&tn->notify_event, tn->notify_receive_fd,
+              EV_READ | EV_PERSIST, cb, me);
+#endif
+    event_base_set(me->base, &tn->notify_event);
+
+    if (event_add(&tn->notify_event, 0) == -1) {
+        fprintf(stderr, "Can't monitor libevent notify pipe\n");
+        exit(1);
+    }
+}
 
 /*
  * Set up a thread's information.
@@ -417,19 +434,10 @@ static void setup_thread(LIBEVENT_THREAD *me) {
     }
 
     /* Listen for notifications from other threads */
-#ifdef HAVE_EVENTFD
-    event_set(&me->notify_event, me->notify_event_fd,
-              EV_READ | EV_PERSIST, thread_libevent_process, me);
-#else
-    event_set(&me->notify_event, me->notify_receive_fd,
-              EV_READ | EV_PERSIST, thread_libevent_process, me);
-#endif
-    event_base_set(me->base, &me->notify_event);
-
-    if (event_add(&me->notify_event, 0) == -1) {
-        fprintf(stderr, "Can't monitor libevent notify pipe\n");
-        exit(1);
-    }
+    setup_thread_notify(me, &me->n, thread_libevent_process);
+    setup_thread_notify(me, &me->ion, thread_libevent_ionotify);
+    pthread_mutex_init(&me->ion_lock, NULL);
+    STAILQ_INIT(&me->ion_head);
 
     me->ev_queue = malloc(sizeof(struct conn_queue));
     if (me->ev_queue == NULL) {
@@ -478,20 +486,19 @@ static void setup_thread(LIBEVENT_THREAD *me) {
     // me->storage is set just before this function is called.
     if (me->storage) {
         thread_io_queue_add(me, IO_QUEUE_EXTSTORE, me->storage,
-            storage_submit_cb, storage_complete_cb, NULL, storage_finalize_cb);
+            storage_submit_cb);
     }
 #endif
 #ifdef PROXY
-    thread_io_queue_add(me, IO_QUEUE_PROXY, settings.proxy_ctx, proxy_submit_cb,
-            proxy_complete_cb, proxy_return_cb, proxy_finalize_cb);
+    thread_io_queue_add(me, IO_QUEUE_PROXY, settings.proxy_ctx, proxy_submit_cb);
 
     // TODO: maybe register hooks to be called here from sub-packages? ie;
     // extstore, TLS, proxy.
     if (settings.proxy_enabled) {
-        proxy_thread_init(me);
+        proxy_thread_init(settings.proxy_ctx, me);
     }
 #endif
-    thread_io_queue_add(me, IO_QUEUE_NONE, NULL, NULL, NULL, NULL, NULL);
+    thread_io_queue_add(me, IO_QUEUE_NONE, NULL, NULL);
 }
 
 /*
@@ -514,9 +521,17 @@ static void *worker_libevent(void *arg) {
     }
 
     register_thread_initialized();
-
-    event_base_loop(me->base, 0);
-
+    while (!event_base_got_exit(me->base)) {
+        event_base_loop(me->base, EVLOOP_ONCE);
+        // Run IO queues after the event loop to catch things like
+        // re-submissions from proxy callbacks.
+        thread_io_queue_submit(me);
+#ifdef PROXY
+        if (me->proxy_ctx) {
+            proxy_gc_poke(me);
+        }
+#endif
+    }
     // same mechanism used to watch for all threads exiting.
     register_thread_initialized();
 
@@ -524,14 +539,52 @@ static void *worker_libevent(void *arg) {
     return NULL;
 }
 
+// Syscalls can be expensive enough that handling a few of them once here can
+// save both throughput and overall latency.
+#define MAX_PIPE_EVENTS 32
+
+// dedicated worker thread notify system for IO objects.
+static void thread_libevent_ionotify(evutil_socket_t fd, short which, void *arg) {
+    LIBEVENT_THREAD *me = arg;
+    uint64_t ev_count = 0;
+    iop_head_t head;
+
+    STAILQ_INIT(&head);
+#ifdef HAVE_EVENTFD
+    if (read(fd, &ev_count, sizeof(uint64_t)) != sizeof(uint64_t)) {
+        if (settings.verbose > 0)
+            fprintf(stderr, "Can't read from libevent pipe\n");
+        return;
+    }
+#else
+    char buf[MAX_PIPE_EVENTS];
+
+    ev_count = read(fd, buf, MAX_PIPE_EVENTS);
+    if (ev_count == 0) {
+        if (settings.verbose > 0)
+            fprintf(stderr, "Can't read from libevent pipe\n");
+        return;
+    }
+#endif
+
+    // pull entire queue and zero the thread head.
+    // need to do this after reading a syscall as we are only guaranteed to
+    // get syscalls if the queue is empty.
+    pthread_mutex_lock(&me->ion_lock);
+    STAILQ_CONCAT(&head, &me->ion_head);
+    pthread_mutex_unlock(&me->ion_lock);
+
+    while (!STAILQ_EMPTY(&head)) {
+        io_pending_t *io = STAILQ_FIRST(&head);
+        STAILQ_REMOVE_HEAD(&head, iop_next);
+        conn_io_queue_return(io);
+    }
+}
 
 /*
  * Processes an incoming "connection event" item. This is called when
  * input arrives on the libevent wakeup pipe.
  */
-// Syscalls can be expensive enough that handling a few of them once here can
-// save both throughput and overall latency.
-#define MAX_PIPE_EVENTS 32
 static void thread_libevent_process(evutil_socket_t fd, short which, void *arg) {
     LIBEVENT_THREAD *me = arg;
     CQ_ITEM *item;
@@ -567,7 +620,7 @@ static void thread_libevent_process(evutil_socket_t fd, short which, void *arg) 
             case queue_new_conn:
                 c = conn_new(item->sfd, item->init_state, item->event_flags,
                                    item->read_buffer_size, item->transport,
-                                   me->base, item->ssl);
+                                   me->base, item->ssl, item->conntag, item->bproto);
                 if (c == NULL) {
                     if (IS_UDP(item->transport)) {
                         fprintf(stderr, "Can't listen for events on UDP socket\n");
@@ -577,17 +630,14 @@ static void thread_libevent_process(evutil_socket_t fd, short which, void *arg) 
                             fprintf(stderr, "Can't listen for events on fd %d\n",
                                 item->sfd);
                         }
-#ifdef TLS
                         if (item->ssl) {
-                            SSL_shutdown(item->ssl);
-                            SSL_free(item->ssl);
+                            ssl_conn_close(item->ssl);
+                            item->ssl = NULL;
                         }
-#endif
                         close(item->sfd);
                     }
                 } else {
                     c->thread = me;
-                    conn_io_queue_setup(c);
 #ifdef TLS
                     if (settings.ssl_enabled && c->ssl != NULL) {
                         assert(c->thread && c->thread->ssl_wbuf);
@@ -612,10 +662,6 @@ static void thread_libevent_process(evutil_socket_t fd, short which, void *arg) 
                 /* asked to stop */
                 event_base_loopexit(me->base, NULL);
                 break;
-            case queue_return_io:
-                /* getting an individual IO object back */
-                conn_io_queue_return(item->io);
-                break;
 #ifdef PROXY
             case queue_proxy_reload:
                 proxy_worker_reload(settings.proxy_ctx, me);
@@ -626,6 +672,17 @@ static void thread_libevent_process(evutil_socket_t fd, short which, void *arg) 
         cqi_free(me->ev_queue, item);
     }
 }
+
+// Interface is slightly different on various platforms.
+// On linux, at least, the len limit is 16 bytes.
+#define THR_NAME_MAXLEN 16
+void thread_setname(pthread_t thread, const char *name) {
+assert(strlen(name) < THR_NAME_MAXLEN);
+#if defined(__linux__) && defined(HAVE_PTHREAD_SETNAME_NP)
+pthread_setname_np(thread, name);
+#endif
+}
+#undef THR_NAME_MAXLEN
 
 // NOTE: need better encapsulation.
 // used by the proxy module to iterate the worker threads.
@@ -713,7 +770,8 @@ select:
  * of an incoming connection.
  */
 void dispatch_conn_new(int sfd, enum conn_states init_state, int event_flags,
-                       int read_buffer_size, enum network_transport transport, void *ssl) {
+                       int read_buffer_size, enum network_transport transport, void *ssl,
+                       uint64_t conntag, enum protocol bproto) {
     CQ_ITEM *item = NULL;
     LIBEVENT_THREAD *thread;
 
@@ -737,6 +795,8 @@ void dispatch_conn_new(int sfd, enum conn_states init_state, int event_flags,
     item->transport = transport;
     item->mode = queue_new_conn;
     item->ssl = ssl;
+    item->conntag = conntag;
+    item->bproto = bproto;
 
     MEMCACHED_CONN_DISPATCH(sfd, (int64_t)thread->thread_id);
     notify_worker(thread, item);
@@ -760,19 +820,32 @@ void proxy_reload_notify(LIBEVENT_THREAD *t) {
 #endif
 
 void return_io_pending(io_pending_t *io) {
-    CQ_ITEM *item = cqi_new(io->thread->ev_queue);
-    if (item == NULL) {
-        // TODO: how can we avoid this?
-        // In the main case I just loop, since a malloc failure here for a
-        // tiny object that's generally in a fixed size queue is going to
-        // implode shortly.
-        return;
+    bool do_notify = false;
+    LIBEVENT_THREAD *t = io->thread;
+    pthread_mutex_lock(&t->ion_lock);
+    if (STAILQ_EMPTY(&t->ion_head)) {
+        do_notify = true;
     }
+    STAILQ_INSERT_TAIL(&t->ion_head, io, iop_next);
+    pthread_mutex_unlock(&t->ion_lock);
 
-    item->mode = queue_return_io;
-    item->io = io;
-
-    notify_worker(io->thread, item);
+    // skip the syscall if there was already data in the queue, as it's
+    // already been notified.
+    if (do_notify) {
+#ifdef HAVE_EVENTFD
+        uint64_t u = 1;
+        if (write(t->ion.notify_event_fd, &u, sizeof(uint64_t)) != sizeof(uint64_t)) {
+            perror("failed writing to worker eventfd");
+            /* TODO: This is a fatal problem. Can it ever happen temporarily? */
+        }
+#else
+        char buf[1] = "c";
+        if (write(t->ion.notify_send_fd, buf, 1) != 1) {
+            perror("Failed writing to notify pipe");
+            /* TODO: This is a fatal problem. Can it ever happen temporarily? */
+        }
+#endif
+    }
 }
 
 /* This misses the allow_new_conns flag :( */
@@ -791,7 +864,7 @@ void sidethread_conn_close(conn *c) {
 /*
  * Allocates a new item.
  */
-item *item_alloc(char *key, size_t nkey, int flags, rel_time_t exptime, int nbytes) {
+item *item_alloc(const char *key, size_t nkey, client_flags_t flags, rel_time_t exptime, int nbytes) {
     item *it;
     /* do_item_alloc handles its own locks */
     it = do_item_alloc(key, nkey, flags, exptime, nbytes);
@@ -802,12 +875,12 @@ item *item_alloc(char *key, size_t nkey, int flags, rel_time_t exptime, int nbyt
  * Returns an item if it hasn't been marked as expired,
  * lazy-expiring as needed.
  */
-item *item_get(const char *key, const size_t nkey, conn *c, const bool do_update) {
+item *item_get(const char *key, const size_t nkey, LIBEVENT_THREAD *t, const bool do_update) {
     item *it;
     uint32_t hv;
     hv = hash(key, nkey);
     item_lock(hv);
-    it = do_item_get(key, nkey, hv, c, do_update);
+    it = do_item_get(key, nkey, hv, t, do_update);
     item_unlock(hv);
     return it;
 }
@@ -815,36 +888,22 @@ item *item_get(const char *key, const size_t nkey, conn *c, const bool do_update
 // returns an item with the item lock held.
 // lock will still be held even if return is NULL, allowing caller to replace
 // an item atomically if desired.
-item *item_get_locked(const char *key, const size_t nkey, conn *c, const bool do_update, uint32_t *hv) {
+item *item_get_locked(const char *key, const size_t nkey, LIBEVENT_THREAD *t, const bool do_update, uint32_t *hv) {
     item *it;
     *hv = hash(key, nkey);
     item_lock(*hv);
-    it = do_item_get(key, nkey, *hv, c, do_update);
+    it = do_item_get(key, nkey, *hv, t, do_update);
     return it;
 }
 
-item *item_touch(const char *key, size_t nkey, uint32_t exptime, conn *c) {
+item *item_touch(const char *key, size_t nkey, uint32_t exptime, LIBEVENT_THREAD *t) {
     item *it;
     uint32_t hv;
     hv = hash(key, nkey);
     item_lock(hv);
-    it = do_item_touch(key, nkey, exptime, hv, c);
+    it = do_item_touch(key, nkey, exptime, hv, t);
     item_unlock(hv);
     return it;
-}
-
-/*
- * Links an item into the LRU and hashtable.
- */
-int item_link(item *item) {
-    int ret;
-    uint32_t hv;
-
-    hv = hash(ITEM_key(item), item->nkey);
-    item_lock(hv);
-    ret = do_item_link(item, hv);
-    item_unlock(hv);
-    return ret;
 }
 
 /*
@@ -865,8 +924,8 @@ void item_remove(item *item) {
  * Unprotected by a mutex lock since the core server does not require
  * it to be thread-safe.
  */
-int item_replace(item *old_it, item *new_it, const uint32_t hv) {
-    return do_item_replace(old_it, new_it, hv);
+int item_replace(item *old_it, item *new_it, const uint32_t hv, const uint64_t cas_in) {
+    return do_item_replace(old_it, new_it, hv, cas_in);
 }
 
 /*
@@ -883,7 +942,7 @@ void item_unlink(item *item) {
 /*
  * Does arithmetic on a numeric item value.
  */
-enum delta_result_type add_delta(conn *c, const char *key,
+enum delta_result_type add_delta(LIBEVENT_THREAD *t, const char *key,
                                  const size_t nkey, bool incr,
                                  const int64_t delta, char *buf,
                                  uint64_t *cas) {
@@ -892,7 +951,7 @@ enum delta_result_type add_delta(conn *c, const char *key,
 
     hv = hash(key, nkey);
     item_lock(hv);
-    ret = do_add_delta(c, key, nkey, incr, delta, buf, cas, hv, NULL);
+    ret = do_add_delta(t, key, nkey, incr, delta, buf, cas, hv, NULL);
     item_unlock(hv);
     return ret;
 }
@@ -900,24 +959,24 @@ enum delta_result_type add_delta(conn *c, const char *key,
 /*
  * Stores an item in the cache (high level, obeys set/add/replace semantics)
  */
-enum store_item_type store_item(item *item, int comm, conn* c) {
+enum store_item_type store_item(item *item, int comm, LIBEVENT_THREAD *t, int *nbytes, uint64_t *cas, const uint64_t cas_in, bool cas_stale) {
     enum store_item_type ret;
     uint32_t hv;
 
     hv = hash(ITEM_key(item), item->nkey);
     item_lock(hv);
-    ret = do_store_item(item, comm, c, hv);
+    ret = do_store_item(item, comm, t, hv, nbytes, cas, cas_in, cas_stale);
     item_unlock(hv);
     return ret;
 }
 
 /******************************* GLOBAL STATS ******************************/
 
-void STATS_LOCK() {
+void STATS_LOCK(void) {
     pthread_mutex_lock(&stats_lock);
 }
 
-void STATS_UNLOCK() {
+void STATS_UNLOCK(void) {
     pthread_mutex_unlock(&stats_lock);
 }
 
@@ -960,6 +1019,7 @@ void threadlocal_stats_aggregate(struct thread_stats *stats) {
 #endif
 #ifdef PROXY
         PROXY_THREAD_STATS_FIELDS
+        stats->proxy_req_active += threads[ii].stats.proxy_req_active;
 #endif
 #undef X
 
@@ -994,6 +1054,25 @@ void slab_stats_aggregate(struct thread_stats *stats, struct slab_stats *out) {
         SLAB_STATS_FIELDS
 #undef X
     }
+}
+
+static void memcached_thread_notify_init(struct thread_notify *tn) {
+#ifdef HAVE_EVENTFD
+        tn->notify_event_fd = eventfd(0, EFD_NONBLOCK);
+        if (tn->notify_event_fd == -1) {
+            perror("failed creating eventfd for worker thread");
+            exit(1);
+        }
+#else
+        int fds[2];
+        if (pipe(fds)) {
+            perror("Can't create notify pipe");
+            exit(1);
+        }
+
+        tn->notify_receive_fd = fds[0];
+        tn->notify_send_fd = fds[1];
+#endif
 }
 
 /*
@@ -1055,25 +1134,12 @@ void memcached_thread_init(int nthreads, void *arg) {
     }
 
     for (i = 0; i < nthreads; i++) {
-#ifdef HAVE_EVENTFD
-        threads[i].notify_event_fd = eventfd(0, EFD_NONBLOCK);
-        if (threads[i].notify_event_fd == -1) {
-            perror("failed creating eventfd for worker thread");
-            exit(1);
-        }
-#else
-        int fds[2];
-        if (pipe(fds)) {
-            perror("Can't create notify pipe");
-            exit(1);
-        }
-
-        threads[i].notify_receive_fd = fds[0];
-        threads[i].notify_send_fd = fds[1];
-#endif
+        memcached_thread_notify_init(&threads[i].n);
+        memcached_thread_notify_init(&threads[i].ion);
 #ifdef EXTSTORE
         threads[i].storage = arg;
 #endif
+        threads[i].thread_baseid = i;
         setup_thread(&threads[i]);
         /* Reserve three fds for the libevent base, and two for the pipe */
         stats_state.reserved_fds += 5;

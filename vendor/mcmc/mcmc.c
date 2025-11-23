@@ -1,21 +1,21 @@
 #include <stdlib.h>
-#include <sys/types.h>
 #include <sys/socket.h>
-#include <sys/uio.h>
+#include <sys/types.h>
 #include <netdb.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <string.h>
-#include <stdint.h>
 #include <errno.h>
 #include <stdio.h>
+#include <limits.h>
+#include <ctype.h>
 
+// TODO: move these structs into mcmc.h, but only expose them if
+// MCMC_EXPOSE_INTERNALS is defined... for tests and this thing.
 #include "mcmc.h"
 
 // TODO: if there's a parse error or unknown status code, we likely have a
 // protocol desync and need to disconnect.
-
-// NOTE: this _will_ change a bit for adding TLS support.
 
 // A "reasonable" minimum buffer size to work with.
 // Callers are allowed to create a buffer of any size larger than this.
@@ -24,8 +24,6 @@
 // at least doubled for wiggle room.
 #define MIN_BUFFER_SIZE 2048
 
-#define FLAG_BUF_IS_ERROR 0x1
-#define FLAG_BUF_IS_NUMERIC 0x2
 #define FLAG_BUF_WANTED_READ 0x4
 
 #define STATE_DEFAULT 0 // looking for any kind of response
@@ -36,40 +34,128 @@
 typedef struct mcmc_ctx {
     int fd;
     int gai_status; // getaddrinfo() last status.
-    int last_sys_error; // last syscall error (connect/etc?)
     int sent_bytes_partial; // note for partially sent buffers.
-    int request_queue; // supposed outstanding replies.
-    int fail_code; // recent failure reason.
     int error; // latest error code.
     uint32_t status_flags; // internal only flags.
-    int state;
 
     // FIXME: s/buffer_used/buffer_filled/ ?
     size_t buffer_used; // amount of bytes read into the buffer so far.
-    size_t buffer_request_len; // cached endpoint for current request
     char *buffer_head; // buffer pointer currently in use.
-    char *buffer_tail; // consumed tail of the buffer.
-
-    // request response detail.
-    mcmc_resp_t *resp;
 } mcmc_ctx_t;
 
 // INTERNAL FUNCTIONS
 
-static int _mcmc_parse_value_line(mcmc_ctx_t *ctx) {
-    char *buf = ctx->buffer_head;
+#define TOKENIZER_MAXLEN USHRT_MAX-1
+
+// Find the starting offsets of each token; ignoring length.
+// This creates a fast small (<= cacheline) index into the request,
+// where we later scan or directly feed data into API's.
+#define _mcmc_tokenize(t, line, len, mstart, max) _mcmc_tokenize_meta(t, line, len, UINT8_MAX, max)
+
+// specialized tokenizer for meta protocol commands or responses, fills in the
+// bitflags while scanning.
+// Function _assumes_ const char *line ends with \n or \r\n, but will not
+// break so long as the passed in 'len' is reasonable.
+MCMC_STATIC int _mcmc_tokenize_meta(mcmc_tokenizer_t *t, const char *line, size_t len, const int mstart, const int max) {
+    const char *s = line;
+    const char *end;
+    t->metaflags = 0;
+
+    // since multigets can be huge, we can't purely judge reqlen against this
+    // limit, but we also can't index past it since the tokens are shorts.
+    if (len > TOKENIZER_MAXLEN) {
+        len = TOKENIZER_MAXLEN;
+    }
+
+    if (line[len-2] == '\r') {
+        end = s + len - 2;
+    } else {
+        end = s + len - 1;
+    }
+
+    int curtoken = 0;
+
+    while (s != end) {
+        if (curtoken >= mstart) {
+            if (*s > 64 && *s < 123) {
+                t->metaflags |= (uint64_t)1 << (*s - 65);
+            } else if (isdigit(*s) == 0) {
+                return MCMC_NOK;
+            }
+        }
+        t->tokens[curtoken] = s - line;
+        if (++curtoken == max) {
+            s++;
+            // hit max tokens before end of the line.
+            // keep advancing so we can place endcap token.
+            s = memchr(s, ' ', end - s);
+            if (!s) {
+                s = end;
+            }
+            break;
+        }
+        s++;
+        // avoid memchr if we were a single byte token.
+        if (*s == ' ') {
+            while (*s == ' ' && s != end) {
+                s++;
+            }
+        } else {
+            // advance over a token
+            s = memchr(s, ' ', end - s);
+            if (!s) {
+                s = end;
+                break;
+            } else {
+                while (*s == ' ' && s != end) {
+                    s++; // skip any spaces until the next token.
+                }
+            }
+        }
+    }
+
+    // endcap token so we can quickly find the length of any token by looking
+    // at the next one.
+    t->tokens[curtoken] = s - line;
+    t->ntokens = curtoken;
+    t->mstart = mstart;
+
+    return MCMC_OK;
+}
+
+__attribute__((unused)) MCMC_STATIC int _mcmc_token_len(const char *line, mcmc_tokenizer_t *t, size_t token) {
+    const char *s = line + t->tokens[token];
+    const char *e = line + t->tokens[token+1];
+    // start of next token is after any space delimiters, so back those out.
+    while (*(e-1) == ' ') {
+        e--;
+    }
+    return e - s;
+}
+
+__attribute__((unused)) MCMC_STATIC const char *_mcmc_token(const char *line, mcmc_tokenizer_t *t, size_t token, int *len) {
+    const char *s = line + t->tokens[token];
+    if (len != NULL) {
+        const char *e = line + t->tokens[token+1];
+        while (*(e-1) == ' ') {
+            e--;
+        }
+        *len = e - s;
+    }
+    return s;
+}
+
+static int _mcmc_parse_value_line(const char *buf, size_t read, mcmc_resp_t *r) {
     // we know that "VALUE " has matched, so skip that.
-    char *p = buf+6;
-    size_t l = ctx->buffer_request_len;
+    const char *p = buf+6;
+    size_t l = r->reslen;
 
     // <key> <flags> <bytes> [<cas unique>]
-    char *key = p;
+    const char *key = p;
     int keylen;
     p = memchr(p, ' ', l - 6);
     if (p == NULL) {
-        // FIXME: these should return MCMC_ERR and set the internal parse
-        // error code.
-        return MCMC_PARSE_ERROR;
+        return -MCMC_ERR_VALUE;
     }
 
     keylen = p - key;
@@ -81,14 +167,14 @@ static int _mcmc_parse_value_line(mcmc_ctx_t *ctx) {
     errno = 0;
     uint32_t flags = strtoul(p, &n, 10);
     if ((errno == ERANGE) || (p == n) || (*n != ' ')) {
-        return MCMC_PARSE_ERROR;
+        return -MCMC_ERR_VALUE;
     }
     p = n;
 
     errno = 0;
     uint32_t bytes = strtoul(p, &n, 10);
     if ((errno == ERANGE) || (p == n)) {
-        return MCMC_PARSE_ERROR;
+        return -MCMC_ERR_VALUE;
     }
     p = n;
 
@@ -98,20 +184,16 @@ static int _mcmc_parse_value_line(mcmc_ctx_t *ctx) {
         errno = 0;
         cas = strtoull(p, &n, 10);
         if ((errno == ERANGE) || (p == n)) {
-            return MCMC_PARSE_ERROR;
+            return -MCMC_ERR_VALUE;
         }
     }
 
     // If we made it this far, we've parsed everything, stuff the details into
     // the context for fetching later.
-    mcmc_resp_t *r = ctx->resp;
-    // FIXME: set to NULL if we don't have the value?
-    r->value = ctx->buffer_tail;
     r->vlen = bytes + 2; // add in the \r\n
-    int buffer_remain = ctx->buffer_used - (ctx->buffer_tail - ctx->buffer_head);
+    int buffer_remain = read - r->reslen;
     if (buffer_remain >= r->vlen) {
         r->vlen_read = r->vlen;
-        ctx->buffer_tail += r->vlen;
     } else {
         r->vlen_read = buffer_remain;
     }
@@ -120,29 +202,51 @@ static int _mcmc_parse_value_line(mcmc_ctx_t *ctx) {
     r->flags = flags;
     r->cas = cas;
     r->type = MCMC_RESP_GET;
-    ctx->state = STATE_GET_RESP;
 
-    // NOTE: if value_offset < buffer_used, has part of the value in the
+    // NOTE: if value_offset < read, has part of the value in the
     // buffer already.
 
-    return MCMC_OK;
+    return MCMC_CODE_OK;
+}
+
+static int _mcmc_parse_stat_line(const char *buf, mcmc_resp_t *r) {
+    const char *p = buf+5; // pass "STAT "
+    size_t l = r->reslen;
+
+    // STAT key value
+    const char *sname = p;
+    p = memchr(p, ' ', l-5);
+    if (p == NULL) {
+        return -MCMC_ERR_VALUE;
+    }
+
+    int snamelen = p - sname;
+    while (*p == ' ') {
+        p++;
+    }
+    const char *stat = p;
+    int statlen = l - (p - buf) - 2;
+
+    r->sname = sname;
+    r->snamelen = snamelen;
+    r->stat = stat;
+    r->statlen = statlen;
+
+    return MCMC_CODE_OK;
 }
 
 // FIXME: This is broken for ASCII multiget.
 // if we get VALUE back, we need to stay in ASCII GET read mode until an END
 // is seen.
-static int _mcmc_parse_response(mcmc_ctx_t *ctx) {
-    char *buf = ctx->buffer_head;
-    char *cur = buf;
-    size_t l = ctx->buffer_request_len;
+static int _mcmc_parse_response(const char *buf, size_t read, mcmc_resp_t *r) {
+    const char *cur = buf;
     int rlen; // response code length.
     int more = 0;
-    mcmc_resp_t *r = ctx->resp;
-    r->reslen = ctx->buffer_request_len;
-    r->type = MCMC_RESP_GENERIC;
+    r->type = MCMC_RESP_FAIL;
 
     // walk until the \r\n
-    while (l-- > 2) {
+    // we can't enter this function without there being a '\n' in the buffer.
+    while (*cur != '\r' && *cur != '\n') {
         if (*cur == ' ') {
             more = 1;
             break;
@@ -157,18 +261,17 @@ static int _mcmc_parse_response(mcmc_ctx_t *ctx) {
     if (buf[0] >= '0' && buf[0] <= '9') {
         // TODO: parse it as a number on request.
         // TODO: validate whole thing as digits here?
-        ctx->status_flags |= FLAG_BUF_IS_NUMERIC;
         r->type = MCMC_RESP_NUMERIC;
+        r->code = MCMC_CODE_OK;
         return MCMC_OK;
     }
 
     if (rlen < 2) {
-        ctx->error = MCMC_PARSE_ERROR_SHORT;
+        r->code = MCMC_ERR_SHORT;
         return MCMC_ERR;
     }
 
-    int rv = MCMC_OK;
-    int code = MCMC_CODE_OK;
+    int code = MCMC_ERR;
     switch (rlen) {
         case 2:
             // meta, "OK"
@@ -183,8 +286,7 @@ static int _mcmc_parse_response(mcmc_ctx_t *ctx) {
             switch (buf[0]) {
             case 'E':
                 if (buf[1] == 'N') {
-                    code = MCMC_CODE_MISS;
-                    // TODO: RESP type
+                    code = MCMC_CODE_END;
                 } else if (buf[1] == 'X') {
                     code = MCMC_CODE_EXISTS;
                 }
@@ -204,7 +306,7 @@ static int _mcmc_parse_response(mcmc_ctx_t *ctx) {
                     // TODO: this just gets returned as an rline?
                     // specific code? specific type?
                     // ME <key> <key=value debug line>
-                    rv = MCMC_OK;
+                    code = MCMC_CODE_OK;
                 }
                 break;
             case 'N':
@@ -218,6 +320,7 @@ static int _mcmc_parse_response(mcmc_ctx_t *ctx) {
                 if (buf[1] == 'K') {
                     // Used by many random management commands
                     r->type = MCMC_RESP_GENERIC;
+                    code = MCMC_CODE_OK;
                 }
                 break;
             case 'V':
@@ -228,15 +331,14 @@ static int _mcmc_parse_response(mcmc_ctx_t *ctx) {
                         char *n = NULL;
                         uint32_t vsize = strtoul(cur, &n, 10);
                         if ((errno == ERANGE) || (cur == n)) {
-                            rv = MCMC_ERR;
+                            r->type = MCMC_RESP_FAIL;
+                            code = -MCMC_ERR_PARSE;
                         } else {
-                            r->value = ctx->buffer_tail;
                             r->vlen = vsize + 2; // tag in the \r\n.
                             // FIXME: macro.
-                            int buffer_remain = ctx->buffer_used - (ctx->buffer_tail - ctx->buffer_head);
+                            int buffer_remain = read - r->reslen;
                             if (buffer_remain >= r->vlen) {
                                 r->vlen_read = r->vlen;
-                                ctx->buffer_tail += r->vlen;
                             } else {
                                 r->vlen_read = buffer_remain;
                             }
@@ -244,9 +346,11 @@ static int _mcmc_parse_response(mcmc_ctx_t *ctx) {
                             if (*cur != ' ') {
                                 more = 0;
                             }
+                            code = MCMC_CODE_OK;
                         }
                     } else {
-                        rv = MCMC_ERR;
+                        r->type = MCMC_RESP_FAIL;
+                        code = -MCMC_ERR_PARSE;
                     }
                 }
                 break;
@@ -254,8 +358,18 @@ static int _mcmc_parse_response(mcmc_ctx_t *ctx) {
             // maybe: if !rv and !fail, do something special?
             // if (more), there are flags. shove them in the right place.
             if (more) {
-                r->rline = cur+1; // eat the space.
-                r->rlen = l-1;
+                // walk until not space
+                while (*cur == ' ') {
+                    cur++;
+                }
+                r->rline = cur;
+                r->rlen = r->reslen - (cur - buf);
+                // cut \n or \r\n
+                if (buf[r->reslen-2] == '\r') {
+                    r->rlen -= 2;
+                } else {
+                    r->rlen--;
+                }
             } else {
                 r->rline = NULL;
                 r->rlen = 0;
@@ -264,42 +378,45 @@ static int _mcmc_parse_response(mcmc_ctx_t *ctx) {
         case 3:
             if (memcmp(buf, "END", 3) == 0) {
                 // Either end of STAT results, or end of ascii GET key list.
-                ctx->state = STATE_DEFAULT;
-                // FIXME: caller needs to understand if this is a real miss.
-                code = MCMC_CODE_MISS;
+                code = MCMC_CODE_END;
                 r->type = MCMC_RESP_END;
-                rv = MCMC_OK;
             }
             break;
         case 4:
             if (memcmp(buf, "STAT", 4) == 0) {
                 r->type = MCMC_RESP_STAT;
-                ctx->state = STATE_STAT_RESP;
-                // TODO: initialize stat reader mode.
+                code = _mcmc_parse_stat_line(buf, r);
             }
             break;
         case 5:
             if (memcmp(buf, "VALUE", 5) == 0) {
                 if (more) {
                     // <key> <flags> <bytes> [<cas unique>]
-                    rv = _mcmc_parse_value_line(ctx);
+                    code = _mcmc_parse_value_line(buf, read, r);
                 } else {
-                    rv = MCMC_ERR; // FIXME: parse error.
+                    code = -MCMC_ERR_PARSE;
                 }
+            } else if (memcmp(buf, "ERROR", 5) == 0) {
+                r->type = MCMC_RESP_ERRMSG;
+                code = -MCMC_CODE_ERROR;
             }
             break;
         case 6:
             if (memcmp(buf, "STORED", 6) == 0) {
+                r->type = MCMC_RESP_GENERIC;
                 code = MCMC_CODE_STORED;
             } else if (memcmp(buf, "EXISTS", 6) == 0) {
+                r->type = MCMC_RESP_GENERIC;
                 code = MCMC_CODE_EXISTS;
                 // TODO: type -> ASCII?
             }
             break;
         case 7:
             if (memcmp(buf, "DELETED", 7) == 0) {
+                r->type = MCMC_RESP_GENERIC;
                 code = MCMC_CODE_DELETED;
             } else if (memcmp(buf, "TOUCHED", 7) == 0) {
+                r->type = MCMC_RESP_GENERIC;
                 code = MCMC_CODE_TOUCHED;
             } else if (memcmp(buf, "VERSION", 7) == 0) {
                 code = MCMC_CODE_VERSION;
@@ -309,30 +426,324 @@ static int _mcmc_parse_response(mcmc_ctx_t *ctx) {
             break;
         case 9:
             if (memcmp(buf, "NOT_FOUND", 9) == 0) {
+                r->type = MCMC_RESP_GENERIC;
                 code = MCMC_CODE_NOT_FOUND;
             }
             break;
         case 10:
             if (memcmp(buf, "NOT_STORED", 10) == 0) {
+                r->type = MCMC_RESP_GENERIC;
                 code = MCMC_CODE_NOT_STORED;
             }
             break;
         default:
             // Unknown code, assume error.
+            if (memcmp(buf, "SERVER_ERROR", 12) == 0) {
+                r->type = MCMC_RESP_ERRMSG;
+                code = -MCMC_CODE_SERVER_ERROR;
+            } else if (memcmp(buf, "CLIENT_ERROR", 12) == 0) {
+                r->type = MCMC_RESP_ERRMSG;
+                code = -MCMC_CODE_CLIENT_ERROR;
+            }
             break;
     }
 
-    r->code = code;
-    if (rv == -1) {
-        // TODO: Finish this.
-        ctx->status_flags |= FLAG_BUF_IS_ERROR;
-        rv = MCMC_ERR;
+    if (code < MCMC_OK) {
+        r->code = -code;
+        return MCMC_ERR;
+    } else {
+        r->code = code;
+        return MCMC_OK;
     }
-
-    return rv;
 }
 
-// EXTERNAL API
+// TODO: possible to codegen the 32 vs 64 variants
+// easy with a macro I just hate how that looks
+#define MCMC_TOKTO32_MAX 11
+#define MCMC_TOKTO64_MAX 22
+
+// TODO: test if __builtin_add_overflow exists and use that instead for
+// hardware boost.
+// just need to split the mul and the add? if (__builtin_mul_overflow(etc))
+// - need a method to force compile both functions for the test suite.
+MCMC_STATIC int mcmc_toktou32(const char *t, size_t len, uint32_t *out) {
+    uint32_t sum = 0;
+    const char *pos = t;
+    // We clamp the possible length to make input length errors less likely to
+    // go for a walk through memory.
+    if (len > MCMC_TOKTO32_MAX) {
+        return MCMC_TOKTO_ELONG;
+    }
+    while (len--) {
+        char num = pos[0] - '0';
+        if (num > -1 && num < 10) {
+            uint32_t lim = (UINT32_MAX - num) / 10;
+            if (sum > lim) {
+                return MCMC_TOKTO_ERANGE;
+            }
+            sum = sum * 10 + num;
+        } else {
+            return MCMC_TOKTO_EINVALID;
+        }
+        pos++;
+    }
+    *out = sum;
+    return MCMC_OK;
+}
+
+MCMC_STATIC int mcmc_toktou64(const char *t, size_t len, uint64_t *out) {
+    uint64_t sum = 0;
+    const char *pos = t;
+    if (len > MCMC_TOKTO64_MAX) {
+        return MCMC_TOKTO_ELONG;
+    }
+    while (len--) {
+        char num = pos[0] - '0';
+        if (num > -1 && num < 10) {
+            uint64_t lim = (UINT64_MAX - num) / 10;
+            if (sum > lim) {
+                return MCMC_TOKTO_ERANGE;
+            }
+            sum = sum * 10 + num;
+        } else {
+            return MCMC_TOKTO_EINVALID;
+        }
+        pos++;
+    }
+    *out = sum;
+    return MCMC_OK;
+}
+
+MCMC_STATIC int mcmc_tokto32(const char *t, size_t len, int32_t *out) {
+    int32_t sum = 0;
+    const char *pos = t;
+    const char *end = pos + len;
+    int is_sig = 0;
+    if (len > MCMC_TOKTO32_MAX) {
+        return MCMC_TOKTO_ELONG;
+    }
+    // If we're negative the first character must be -
+    if (pos != end && pos[0] == '-') {
+        pos++;
+        is_sig = 1;
+    }
+    while (pos != end) {
+        char num = pos[0] - '0';
+        if (num > -1 && num < 10) {
+            if (is_sig) {
+                int32_t lim = (INT32_MIN + num) / 10;
+                if (sum < lim) {
+                    return MCMC_TOKTO_ERANGE;
+                }
+                sum = sum * 10 - num;
+            } else {
+                int32_t lim = (INT32_MAX - num) / 10;
+                if (sum > lim) {
+                    return MCMC_TOKTO_ERANGE;
+                }
+                sum = sum * 10 + num;
+            }
+        } else {
+            return MCMC_TOKTO_EINVALID;
+        }
+        pos++;
+    }
+    *out = sum;
+    return MCMC_OK;
+}
+
+MCMC_STATIC int mcmc_tokto64(const char *t, size_t len, int64_t *out) {
+    int64_t sum = 0;
+    const char *pos = t;
+    const char *end = pos + len;
+    int is_sig = 0;
+    if (len > MCMC_TOKTO64_MAX) {
+        return MCMC_TOKTO_ELONG;
+    }
+    // If we're negative the first character must be -
+    if (pos != end && pos[0] == '-') {
+        pos++;
+        is_sig = 1;
+    }
+    while (pos != end) {
+        char num = pos[0] - '0';
+        if (num > -1 && num < 10) {
+            if (is_sig) {
+                int64_t lim = (INT64_MIN + num) / 10;
+                if (sum < lim) {
+                    return MCMC_TOKTO_ERANGE;
+                }
+                sum = sum * 10 - num;
+            } else {
+                int64_t lim = (INT64_MAX - num) / 10;
+                if (sum > lim) {
+                    return MCMC_TOKTO_ERANGE;
+                }
+                sum = sum * 10 + num;
+            }
+        } else {
+            return MCMC_TOKTO_EINVALID;
+        }
+        pos++;
+    }
+    *out = sum;
+    return MCMC_OK;
+}
+
+// END INTERNAL FUNCTIONS
+
+// Context-less bare API.
+
+// TODO: ideally this does a macro test of t->ntokens before calling a
+// function. are compilers smart enough that I don't have to do this tho?
+int mcmc_tokenize_res(const char *l, size_t len, mcmc_tokenizer_t *t) {
+    if (t->ntokens == 0) {
+        return _mcmc_tokenize_meta(t, l, len, 1, MCMC_PARSER_MAX_TOKENS-1);
+    }
+    return 0;
+}
+
+int mcmc_tokenize(const char *l, size_t len, mcmc_tokenizer_t *t, int meta_offset) {
+    return _mcmc_tokenize_meta(t, l, len, meta_offset, MCMC_PARSER_MAX_TOKENS-1);
+}
+
+const char *mcmc_token_get(const char *l, mcmc_tokenizer_t *t, int idx, int *len) {
+    if (idx >= 0 && idx < t->ntokens) {
+        return _mcmc_token(l, t, idx, len);
+    } else {
+        return NULL;
+    }
+}
+
+#define X(n, p, c) \
+    int n(const char *l, mcmc_tokenizer_t *t, int idx, p *val) { \
+        if (idx > 0 && idx < t->ntokens) { \
+            int tlen = 0; \
+            const char *tok = _mcmc_token(l, t, idx, &tlen); \
+            return c(tok, tlen, val); \
+        } else { \
+            return MCMC_ERR; \
+        } \
+    }
+
+X(mcmc_token_get_u32, uint32_t, mcmc_toktou32)
+X(mcmc_token_get_u64, uint64_t, mcmc_toktou64)
+X(mcmc_token_get_32, int32_t, mcmc_tokto32)
+X(mcmc_token_get_64, int64_t, mcmc_tokto64)
+
+#undef X
+
+int mcmc_token_has_flag(const char *l, mcmc_tokenizer_t *t, char flag) {
+    if (flag < 65 || flag > 122) {
+        return MCMC_ERR;
+    }
+    uint64_t flagbit = (uint64_t)1 << (flag-65);
+    if (t->metaflags & flagbit) {
+        return MCMC_OK;
+    } else {
+        return MCMC_NOK;
+    }
+}
+
+// User can optionally call has_flag or has_flag_bit before calling these
+// functions. Is optional because it can be either wasteful to check if the
+// flag will always be there, or it's useful to the caller to know the flag
+// exists but there wasn't a token attached or we failed to parse it.
+const char *mcmc_token_get_flag(const char *l, mcmc_tokenizer_t *t, char flag, int *len) {
+    for (int x = t->mstart; x < t->ntokens; x++) {
+        const char *tflag = l + t->tokens[x];
+        if (tflag[0] == flag) {
+            int tlen = _mcmc_token_len(l, t, x) - 1; // subtract the flag.
+            // ensure the flag actually has a token.
+            if (tlen > 0) {
+                if (len) {
+                    *len = tlen;
+                }
+                return tflag+1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    return NULL;
+}
+
+int mcmc_token_get_flag_u32(const char *l, mcmc_tokenizer_t *t, char flag, uint32_t *val) {
+    int tlen = 0;
+    const char *tok = mcmc_token_get_flag(l, t, flag, &tlen);
+    if (tok) {
+        return mcmc_toktou32(tok, tlen, val);
+    }
+
+    return MCMC_NOK;
+}
+
+int mcmc_token_get_flag_u64(const char *l, mcmc_tokenizer_t *t, char flag, uint64_t *val) {
+    int tlen = 0;
+    const char *tok = mcmc_token_get_flag(l, t, flag, &tlen);
+    if (tok) {
+        return mcmc_toktou64(tok, tlen, val);
+    }
+
+    return MCMC_NOK;
+}
+
+int mcmc_token_get_flag_32(const char *l, mcmc_tokenizer_t *t, char flag, int32_t *val) {
+    int tlen = 0;
+    const char *tok = mcmc_token_get_flag(l, t, flag, &tlen);
+    if (tok) {
+        return mcmc_tokto32(tok, tlen, val);
+    }
+
+    return MCMC_NOK;
+}
+
+int mcmc_token_get_flag_64(const char *l, mcmc_tokenizer_t *t, char flag, int64_t *val) {
+    int tlen = 0;
+    const char *tok = mcmc_token_get_flag(l, t, flag, &tlen);
+    if (tok) {
+        return mcmc_tokto64(tok, tlen, val);
+    }
+
+    return MCMC_NOK;
+}
+
+int mcmc_token_get_flag_idx(const char *l, mcmc_tokenizer_t *t, char flag) {
+    for (int x = t->mstart; x < t->ntokens; x++) {
+        const char *tflag = l + t->tokens[x];
+        if (tflag[0] == flag) {
+            return x;
+        }
+    }
+
+    return MCMC_NOK;
+}
+
+// Directly parse a buffer with read data of size len.
+// r->reslen + r->vlen_read is the bytes consumed from the buffer read.
+// Caller manages how to retry if MCMC_WANT_READ or an error happens.
+int mcmc_parse_buf(const char *buf, size_t read, mcmc_resp_t *r) {
+    char *el;
+
+    memset(r, 0, sizeof(*r));
+    el = memchr(buf, '\n', read);
+    if (el == NULL) {
+        r->code = MCMC_WANT_READ;
+        return MCMC_ERR;
+    }
+
+    // Consume through the newline, note where the value would start if exists
+    r->value = el+1;
+    r->reslen = r->value - buf;
+
+    // FIXME: the server must be stricter in what it sends back. should always
+    // have a \r. check for it and fail?
+
+    return _mcmc_parse_response(buf, read, r);
+}
+
+// Context-ful API.
 
 int mcmc_fd(void *c) {
     mcmc_ctx_t *ctx = (mcmc_ctx_t *)c;
@@ -348,49 +759,6 @@ size_t mcmc_size(int options) {
 // but this is probably more convenient for the caller if it's less dynamic.
 size_t mcmc_min_buffer_size(int options) {
     return MIN_BUFFER_SIZE;
-}
-
-char *mcmc_read_prep(void *c, char *buf, size_t bufsize, size_t *bufremain) {
-    mcmc_ctx_t *ctx = c;
-    char *b = buf + ctx->buffer_used;
-    *bufremain = bufsize - ctx->buffer_used;
-    return b;
-}
-
-// Directly parse a buffer with read data of size len.
-// r->reslen + r->vlen_read is the bytes consumed from the buffer read.
-// Caller manages how to retry if MCMC_WANT_READ or an error happens.
-// FIXME: not sure if to keep this command to a fixed buffer size, or continue
-// to use the ctx->buffer_used bits... if we keep the buffer_used stuff caller can
-// loop without memmove'ing the buffer?
-int mcmc_parse_buf(void *c, char *buf, size_t read, mcmc_resp_t *r) {
-    mcmc_ctx_t *ctx = c;
-    char *el;
-    ctx->buffer_used += read;
-
-    el = memchr(buf, '\n', ctx->buffer_used);
-    if (el == NULL) {
-        return MCMC_WANT_READ;
-    }
-
-    memset(r, 0, sizeof(*r));
-
-    // Consume through the newline.
-    // buffer_tail now points to where value could start.
-    // FIXME: ctx->value ?
-    ctx->buffer_tail = el+1;
-
-    // FIXME: the server must be stricter in what it sends back. should always
-    // have a \r. check for it and fail?
-    ctx->buffer_request_len = ctx->buffer_tail - buf;
-    // leave the \r\n in the line end cache.
-    ctx->buffer_head = buf;
-    // TODO: handling for nonblock case.
-
-    // We have a result line. Now pass it through the parser.
-    // Then we indicate to the user that a response is ready.
-    ctx->resp = r;
-    return _mcmc_parse_response(ctx);
 }
 
 /*** Functions wrapping syscalls **/
@@ -426,14 +794,15 @@ int mcmc_connect(void *c, char *host, char *port, int options) {
     int sock;
     int res = MCMC_CONNECTED;
     struct addrinfo hints;
-    struct addrinfo *ai;
-    struct addrinfo *next;
+    struct addrinfo *ai = NULL;
+    struct addrinfo *next = NULL;
 
     // Since our cx memory was likely malloc'ed, ensure we start clear.
     memset(ctx, 0, sizeof(mcmc_ctx_t));
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
+    ctx->fd = 0;
 
     s = getaddrinfo(host, port, &hints, &ai);
 
@@ -454,7 +823,15 @@ int mcmc_connect(void *c, char *host, char *port, int options) {
         if (sock == -1)
             continue;
 
-        // TODO: NONBLOCK
+        if (options & MCMC_OPTION_TCP_KEEPALIVE) {
+            int optval = 1;
+            if (setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &optval, sizeof(optval)) < 0) {
+                res = MCMC_ERR;
+                close(sock);
+                goto end;
+            }
+        }
+
         if (options & MCMC_OPTION_NONBLOCK) {
             int flags = fcntl(sock, F_GETFL);
             if (flags < 0) {
@@ -523,7 +900,6 @@ int mcmc_send_request(void *c, const char *request, int len, int count) {
         ctx->sent_bytes_partial += sent;
         return MCMC_WANT_WRITE;
     } else {
-        ctx->request_queue += count;
         ctx->sent_bytes_partial = 0;
     }
 
@@ -554,16 +930,19 @@ int mcmc_request_writev(void *c, const struct iovec *iov, int iovcnt, ssize_t *s
     if (*sent < tosend) {
         // can happen anytime, but mostly in nonblocking mode.
         return MCMC_WANT_WRITE;
-    } else {
-        // FIXME: user has to keep submitting the same count value...
-        // should decide on whether or not to give up on this.
-        ctx->request_queue += count;
     }
 
     return MCMC_OK;
 }
 
-// TODO: avoid recv if we have bytes in the buffer.
+// TODO: return consumed bytes and end ptr?
+// FIXME: mcmc no longer tracks the buffer inbetween commands, which was
+// causing issues with the API and bugs.
+// This function wraps the recv call, so it needs to understand the buffer a
+// little bit. Since memcached doesn't currently use this function I'm
+// commenting it out with this note so it can be rewritten in terms of an
+// external buffer later.
+/*
 int mcmc_read(void *c, char *buf, size_t bufsize, mcmc_resp_t *r) {
     mcmc_ctx_t *ctx = (mcmc_ctx_t *)c;
     char *el;
@@ -606,45 +985,24 @@ int mcmc_read(void *c, char *buf, size_t bufsize, mcmc_resp_t *r) {
     }
 parse:
     // Consume through the newline.
-    // buffer_tail now points to where a value could start.
-    ctx->buffer_tail = el+1;
+    r->value = el+1;
 
     // FIXME: the server must be stricter in what it sends back. should always
     // have a \r. check for it and fail?
-    ctx->buffer_request_len = ctx->buffer_tail - buf;
+    ctx->buffer_request_len = r->value - buf;
     // leave the \r\n in the line end cache.
     ctx->buffer_head = buf;
     // TODO: handling for nonblock case.
 
     // We have a result line. Now pass it through the parser.
     // Then we indicate to the user that a response is ready.
-    ctx->resp = r;
-    return _mcmc_parse_response(ctx);
+    return _mcmc_parse_response(ctx, r);
 }
+*/
 
 void mcmc_get_error(void *c, char *code, size_t clen, char *msg, size_t mlen) {
     code[0] = '\0';
     msg[0] = '\0';
-}
-
-int mcmc_read_value_buf(void *c, char *val, const size_t vsize, int *read) {
-    mcmc_ctx_t *ctx = (mcmc_ctx_t *)c;
-
-    // If the distance between tail/head is smaller than what we read into the
-    // main buffer, we have some value to copy out.
-    int leftover = ctx->buffer_used - (ctx->buffer_tail - ctx->buffer_head);
-    if (leftover > 0) {
-        int tocopy = leftover > vsize ? vsize : leftover;
-        memcpy(val + *read, ctx->buffer_tail, tocopy);
-        ctx->buffer_tail += tocopy;
-        *read += tocopy;
-        if (leftover > tocopy) {
-            // FIXME: think we need a specific code for "value didn't fit"
-            return MCMC_WANT_READ;
-        }
-    }
-
-    return MCMC_OK;
 }
 
 // read into the buffer, up to a max size of vsize.
@@ -653,38 +1011,36 @@ int mcmc_read_value_buf(void *c, char *val, const size_t vsize, int *read) {
 // value and reuse the same buffer, by adjusting vsize and *read between
 // calls.
 // vsize must not be larger than the remaining value size pending read.
-int mcmc_read_value(void *c, char *val, const size_t vsize, int *read) {
+/* TODO: see notes on mcmc_read()
+int mcmc_read_value(void *c, char *val, mcmc_resp_t *r, int *read) {
     mcmc_ctx_t *ctx = (mcmc_ctx_t *)c;
     size_t l;
 
     // If the distance between tail/head is smaller than what we read into the
     // main buffer, we have some value to copy out.
-    int leftover = ctx->buffer_used - (ctx->buffer_tail - ctx->buffer_head);
-    if (leftover > 0) {
-        int tocopy = leftover > vsize ? vsize : leftover;
-        memcpy(val + *read, ctx->buffer_tail, tocopy);
-        ctx->buffer_tail += tocopy;
-        *read += tocopy;
-        if (leftover > tocopy) {
-            // FIXME: think we need a specific code for "value didn't fit"
-            return MCMC_WANT_READ;
+    size_t vsize = r->vlen;
+    if (*read < r->vlen_read) {
+        memcpy(val + *read, r->value, r->vlen_read);
+        *read += r->vlen_read;
+        if (r->vlen_read >= r->vlen) {
+            return MCMC_OK;
         }
     }
 
     char *v = val + *read;
     l = vsize - *read;
 
-    int r = recv(ctx->fd, v, l, 0);
-    if (r == 0) {
+    int rd = recv(ctx->fd, v, l, 0);
+    if (rd == 0) {
         // TODO: some internal disconnect work?
         return MCMC_NOT_CONNECTED;
     }
     // FIXME: EAGAIN || EWOULDBLOCK!
-    if (r == -1) {
+    if (rd == -1) {
         return MCMC_ERR;
     }
 
-    *read += r;
+    *read += rd;
 
     if (*read < vsize) {
         return MCMC_WANT_READ;
@@ -692,28 +1048,7 @@ int mcmc_read_value(void *c, char *val, const size_t vsize, int *read) {
         return MCMC_OK;
     }
 }
-
-char *mcmc_buffer_consume(void *c, int *remain) {
-    mcmc_ctx_t *ctx = (mcmc_ctx_t *)c;
-    ctx->buffer_used -= ctx->buffer_tail - ctx->buffer_head;
-    int used = ctx->buffer_used;
-    char *newbuf = ctx->buffer_tail;
-
-    // FIXME: request_queue-- is in the wrong place.
-    // TODO: which of these _must_ be reset between requests? I think very
-    // little?
-    ctx->request_queue--;
-    ctx->status_flags = 0;
-    ctx->buffer_head = NULL;
-    ctx->buffer_tail = NULL;
-
-    if (used) {
-        *remain = used;
-        return newbuf;
-    } else {
-        return NULL;
-    }
-}
+*/
 
 int mcmc_disconnect(void *c) {
     mcmc_ctx_t *ctx = (mcmc_ctx_t *)c;
@@ -721,6 +1056,7 @@ int mcmc_disconnect(void *c) {
     // FIXME: I forget if 0 can be valid.
     if (ctx->fd != 0) {
         close(ctx->fd);
+        ctx->fd = 0;
         return MCMC_OK;
     } else {
         return MCMC_NOT_CONNECTED;

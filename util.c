@@ -5,8 +5,9 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#include <sys/time.h>
 
-#include "memcached.h"
+#include "util.h"
 
 static char *uriencode_map[256];
 static char uriencode_str[768];
@@ -43,6 +44,23 @@ bool uriencode(const char *src, char *dst, const size_t srclen, const size_t dst
     return true;
 }
 
+// No null byte termination, no dst length check, _must_ be at least 3x the
+// size of srclen.
+char *uriencode_p(const char *src, char *dst, const size_t srclen) {
+    int x;
+    size_t d = 0;
+    for (x = 0; x < srclen; x++) {
+        if (uriencode_map[(unsigned char) src[x]] != NULL) {
+            memcpy(&dst[d], uriencode_map[(unsigned char) src[x]], 3);
+            d += 3;
+        } else {
+            dst[d] = src[x];
+            d++;
+        }
+    }
+    return dst+d;
+}
+
 /* Avoid warnings on solaris, where isspace() is an index into an array, and gcc uses signed chars */
 #define xisspace(c) isspace((unsigned char)c)
 
@@ -61,7 +79,7 @@ bool safe_strtoull(const char *str, uint64_t *out) {
             /* only check for negative signs in the uncommon case when
              * the unsigned number is so big that it's negative as a
              * signed number. */
-            if (strchr(str, '-') != NULL) {
+            if (memchr(str, '-', endptr - str) != NULL) {
                 return false;
             }
         }
@@ -91,7 +109,7 @@ bool safe_strtoull_hex(const char *str, uint64_t *out) {
             /* only check for negative signs in the uncommon case when
              * the unsigned number is so big that it's negative as a
              * signed number. */
-            if (strchr(str, '-') != NULL) {
+            if (memchr(str, '-', endptr - str) != NULL) {
                 return false;
             }
         }
@@ -136,7 +154,7 @@ bool safe_strtoul(const char *str, uint32_t *out) {
             /* only check for negative signs in the uncommon case when
              * the unsigned number is so big that it's negative as a
              * signed number. */
-            if (strchr(str, '-') != NULL) {
+            if (memchr(str, '-', endptr - str) != NULL) {
                 return false;
             }
         }
@@ -262,4 +280,16 @@ uint64_t htonll(uint64_t val) {
    return mc_swap64(val);
 }
 #endif
+
+// adds ts2 to ts1
+#define NSEC_PER_SEC 1000000000
+void mc_timespec_add(struct timespec *ts1,
+        struct timespec *ts2) {
+    ts1->tv_sec += ts2->tv_sec;
+    ts1->tv_nsec += ts2->tv_nsec;
+    if (ts1->tv_nsec >= NSEC_PER_SEC) {
+        ts1->tv_sec++;
+        ts1->tv_nsec -= NSEC_PER_SEC;
+    }
+}
 

@@ -1,4 +1,4 @@
-#!/usr/bin/perl
+#!/usr/bin/env perl
 
 use strict;
 use warnings;
@@ -6,6 +6,7 @@ use Test::More;
 use FindBin qw($Bin);
 use lib "$Bin/lib";
 use MemcachedTest;
+use Data::Dumper qw/Dumper/;
 
 my $server = new_memcached();
 my $sock = $server->sock;
@@ -101,16 +102,12 @@ my $sock = $server->sock;
 # c: return current CAS
 # v: return new value
 #
+# All commands:
+# E(token): if supplied, set as CAS field on successful update operation
+#
 # mn\r\n
 # response:
 # MN\r\n
-
-# metaget tests
-
-# basic test
-# - raw mget
-# - raw mget miss
-# - raw mget bad key
 
 # Test basic parser.
 {
@@ -127,6 +124,14 @@ my $sock = $server->sock;
 
     print $sock "me foo\r\n";
     like(scalar <$sock>, qr/^ME foo /, "raw mget result");
+}
+
+# mdelete had excess space before newline.
+{
+    print $sock "md deltest\r\n";
+    is(scalar <$sock>, "NF\r\n", "delete status is correct");
+    print $sock "md foo\r\n";
+    is(scalar <$sock>, "HD\r\n", "delete status is correct");
 }
 
 # mget with arguments
@@ -148,7 +153,46 @@ my $sock = $server->sock;
 }
 
 {
-    diag "basic mset CAS";
+    note "ensure mset flag reflection doesn't bleed";
+    # mset return flags are internally implemented by stashing the flags in
+    # the write buffer then re-parsing them later (to preserve order...) so we
+    # need to check extra that I'm not being a dingus and forgetting a break
+    # statement.
+    print $sock "ms a 1\r\n1\r\n";
+    is(scalar <$sock>, "HD\r\n", "no flags");
+
+    print $sock "ms a 1 c\r\n1\r\n";
+    like(scalar <$sock>, qr/^HD c\d+\r\n/, "c flag");
+
+    print $sock "ms a 1 Otest\r\n1\r\n";
+    like(scalar <$sock>, qr/^HD Otest\r\n/, "O flag");
+
+    print $sock "ms a 1 s\r\n1\r\n";
+    like(scalar <$sock>, qr/^HD s1\r\n/, "s flag");
+
+    print $sock "ms a 1 k\r\n1\r\n";
+    like(scalar <$sock>, qr/^HD ka\r\n/, "k flag");
+}
+
+{
+    note "client flags";
+    my @fset = (0, 123, 2**16-1, 2**31);
+    my $stats = mem_stats($sock, "settings");
+    if ($stats->{client_flags_size} == 8) {
+        note "extra tests for large flags";
+        push(@fset, 2**32);
+        push(@fset, 2**48);
+    }
+    for my $flags (@fset) {
+        print $sock "ms a 1 F$flags\r\n1\r\n";
+        is(scalar <$sock>, "HD\r\n", "client flags $flags set");
+        my $res = mget($sock, 'a', 'f');
+        is(get_flag($res, 'f'), $flags, "client flags $flags returned");
+    }
+}
+
+{
+    note "basic mset CAS";
     my $key = "msetcas";
     print $sock "ms $key 2\r\nbo\r\n";
     like(scalar <$sock>, qr/^HD/, "set test key");
@@ -165,8 +209,77 @@ my $sock = $server->sock;
     like(scalar <$sock>, qr/^HD c\d+/, "success on correct cas");
 }
 
+subtest 'mset with E CAS override' => sub {
+    my $key = "msetE";
+    my $cas = "973";
+    print $sock "ms $key 2 E$cas\r\nji\r\n";
+    like(scalar <$sock>, qr/^HD/, "set test key");
+
+    my $res = mget($sock, $key, 'c');
+    is(get_flag($res, 'c'), $cas, "got correct cas back");
+
+    my $cas2 = "4000";
+    print $sock "ms $key 2 c C$cas E$cas2\r\nlo\r\n";
+    like(scalar <$sock>, qr/^HD c$cas2/, "overwrite test key with new CAS");
+};
+
+subtest 'mget vivify with CAS override' => sub {
+    my $k = "mgetE";
+    my $cas = "9876";
+    my $res = mget($sock, $k, "s c v N30 t E$cas");
+    ok(find_flags($res, 'sctW'), "got expected flag results");
+    is(get_flag($res, 'Z'), "", "no already sent token");
+    is(get_flag($res, 'c'), $cas, "CAS was properly overridden");
+
+    # ensure we ignore the E when nothing was supposed to change
+    $res = mget($sock, $k, "c E5");
+    ok(find_flags($res, 'cZ'), "got expected flag results");
+    is(get_flag($res, 'c'), $cas, "CAS was not overridden");
+};
+
+subtest 'mdelete with CAS override' => sub {
+    my $k = "mdelE";
+    my $cas = "1234";
+
+    print $sock "ms $k 2 E$cas\r\nmE\r\n";
+    like(scalar <$sock>, qr/^HD/, "set test key");
+
+    my $res = mget($sock, $k, 'c');
+    is(get_flag($res, 'c'), $cas, "got cas value back");
+
+    my $ncas = "5678";
+    # update the CAS and invalidate the delete
+    print $sock "md $k C$cas E$ncas I\r\n";
+    my $dres = scalar <$sock>;
+    like($dres, qr/^HD/, "mdeleted key");
+
+    $res = mget($sock, $k, 'c');
+    is(get_flag($res, 'c'), $ncas, "got cas value back");
+};
+
+subtest 'marith with CAS override' => sub {
+    my $k = "maE";
+    my $cas = "4321";
+
+    # cas override during autoviv
+    my $res = marith($sock, $k, "v N0 c E$cas J5");
+    is($res->{val}, '5', "ma seeded");
+    is(get_flag($res, 'c'), $cas, "CAS came back");
+
+    $res = marith($sock, $k, "C$cas c v");
+    is($res->{val}, '6', "ma incremented");
+    # We didn't specify what the new CAS should be, so when the number changed
+    # it got a new internal CAS
+    isnt(get_flag($res, 'c'), $cas, "CAS came back");
+
+    my $ncas = "8765";
+    $res = marith($sock, $k, "c v E$ncas");
+    is($res->{val}, '7', "ma incremented");
+    is(get_flag($res, 'c'), $ncas, "CAS came back");
+};
+
 {
-    diag "mdelete with cas";
+    note "mdelete with cas";
     my $key = "mdeltest";
     print $sock "ms $key 2\r\nzo\r\n";
     like(scalar <$sock>, qr/^HD/, "set test key");
@@ -183,7 +296,7 @@ my $sock = $server->sock;
 }
 
 {
-    diag "encoded binary keys";
+    note "encoded binary keys";
     # 44OG44K544OI is "tesuto" in katakana
     my $tesuto = "44OG44K544OI";
     print $sock "ms $tesuto 2 b\r\npo\r\n";
@@ -200,18 +313,18 @@ my $sock = $server->sock;
 }
 
 {
-    diag "marithmetic tests";
+    note "marithmetic tests";
     print $sock "ma mo\r\n";
-    like(scalar <$sock>, qr/^NF/, "incr miss");
+    like(scalar <$sock>, qr/^NF\r/, "incr miss");
 
     print $sock "ma mo D1\r\n";
-    like(scalar <$sock>, qr/^NF/, "incr miss with argument");
+    like(scalar <$sock>, qr/^NF\r/, "incr miss with argument");
 
     print $sock "set mo 0 0 1\r\n1\r\n";
     like(scalar <$sock>, qr/^STORED/, "stored with set");
 
     print $sock "ma mo\r\n";
-    like(scalar <$sock>, qr/^HD/, "incr'd a set value");
+    like(scalar <$sock>, qr/^HD\r/, "incr'd a set value");
 
     print $sock "set mo 0 0 1\r\nq\r\n";
     like(scalar <$sock>, qr/^STORED/, "stored with set");
@@ -220,7 +333,7 @@ my $sock = $server->sock;
     like(scalar <$sock>, qr/^CLIENT_ERROR /, "cannot incr non-numeric value");
 
     print $sock "ma mu N90\r\n";
-    like(scalar <$sock>, qr/^HD/, "incr with seed");
+    like(scalar <$sock>, qr/^HD\r/, "incr with seed");
     my $res = mget($sock, 'mu', 's t v Ofoo k');
     ok(keys %$res, "not a miss");
     ok(find_flags($res, 'st'), "got main flags back");
@@ -250,7 +363,7 @@ my $sock = $server->sock;
     is($res->{val}, '0', 'land at 0 for over-decrement');
 
     print $sock "ma mi q D1\r\nmn\r\n";
-    like(scalar <$sock>, qr/^MN/, "quiet increment");
+    like(scalar <$sock>, qr/^MN\r/, "quiet increment");
 
     # CAS routines.
     $res = marith($sock, 'mc', 'N0 c v');
@@ -268,7 +381,7 @@ my $sock = $server->sock;
 # mset tests with mode switch flag (M)
 
 {
-    diag "mset mode switch";
+    note "mset mode switch";
     print $sock "ms modedefault 2 T120\r\naa\r\n";
     like(scalar <$sock>, qr/^HD/, "default set mode");
     mget_is({ sock => $sock,
@@ -319,6 +432,32 @@ my $sock = $server->sock;
     # invalid mode
     print $sock "ms modetest 2 T120 MZ\r\ntt\r\n";
     like(scalar <$sock>, qr/^CLIENT_ERROR /, "invalid mode");
+}
+
+# Append tests
+{
+    print $sock "ms appendcas 2 MA C5000 T30\r\nhi\r\n";
+    is(scalar <$sock>, "NS\r\n", "ms append with bad cas");
+    print $sock "ms appendcas 2 MA T30\r\nhi\r\n";
+    is(scalar <$sock>, "NS\r\n", "ms append straight miss");
+    print $sock "ms appendcas 2 T30 c\r\nho\r\n";
+    my $res = <$sock>;
+    my $r = parse_res($res);
+    my $cas = get_flag($r, 'c');
+    print $sock "ms appendcas 2 MA C$cas T30\r\nhi\r\n";
+    is(scalar <$sock>, "HD\r\n", "ms append with good cas");
+
+    # Autovivify append.
+    print $sock "ms appendviv 2 MA N30\r\nmo\r\n";
+    is(scalar <$sock>, "HD\r\n", "ms append with autovivify");
+    mget_is({ sock => $sock,
+              flags => 's v',
+              eflags => 's2' },
+             'appendviv', 'mo', "retrieved autoviv append");
+
+    # Test full size on append.
+    print $sock "ms appendviv 2 MA N30 s\r\nko\r\n";
+    is(scalar <$sock>, "HD s4\r\n", "got appended length");
 }
 
 # lease-test, use two sockets? one socket should be fine, actually.
@@ -488,7 +627,7 @@ my $sock = $server->sock;
 #     - this should probably be conditional.
 
 {
-    diag "starting serve stale with mdelete";
+    note "starting serve stale with mdelete";
     my ($ttl, $cas, $res);
     print $sock "set toinv 0 0 3\r\nmoo\r\n";
     is(scalar <$sock>, "STORED\r\n", "stored key 'toinv'");
@@ -497,9 +636,9 @@ my $sock = $server->sock;
     unlike($res->{flags}, qr/[XWZ]/, "no extra flags");
 
     # Lets mark the sucker as invalid, and drop its TTL to 30s
-    diag "running mdelete";
+    note "running mdelete";
     print $sock "md toinv I T30\r\n";
-    like(scalar <$sock>, qr/^HD /, "mdelete'd key");
+    like(scalar <$sock>, qr/^HD/, "mdelete'd key");
 
     # TODO: decide on if we need an explicit flag for "if I fetched a stale
     # value, does winning matter?
@@ -515,14 +654,14 @@ my $sock = $server->sock;
     ok($res->{size} == 3, "Size returned correctly");
     is($res->{val}, "moo", "value matches");
 
-    diag "trying to fail then stale set via mset";
+    note "trying to fail then stale set via mset";
     print $sock "ms toinv 1 T90 C0\r\nf\r\n";
     like(scalar <$sock>, qr/^EX/, "failed to SET: low CAS didn't match");
 
     print $sock "ms toinv 1 I T90 C1\r\nf\r\n";
     like(scalar <$sock>, qr/^HD/, "SET an invalid/stale item");
 
-    diag "confirm item still stale, and TTL wasn't raised.";
+    note "confirm item still stale, and TTL wasn't raised.";
     $res = mget($sock, 'toinv', 's t c v');
     like($res->{flags}, qr/X/, "item is marked stale");
     like($res->{flags}, qr/Z/, "win token already sent");
@@ -532,7 +671,7 @@ my $sock = $server->sock;
 
     # TODO: CAS too high?
 
-    diag "do valid mset";
+    note "do valid mset";
     $cas = get_flag($res, 'c');
     print $sock "ms toinv 1 T90 C$cas\r\ng\r\n";
     like(scalar <$sock>, qr/^HD/, "SET over the stale item");
@@ -552,11 +691,11 @@ my $sock = $server->sock;
 # generate something. Not weird to parse like 'noreply' token was...
 # mget's with hits should return real data.
 {
-    diag "testing quiet flag";
+    note "testing quiet flag";
     print $sock "ms quiet 2 q\r\nmo\r\n";
     print $sock "md quiet q\r\n";
     print $sock "mg quiet s v q\r\n";
-    diag "now purposefully cause an error\r\n";
+    note "now purposefully cause an error\r\n";
     print $sock "ms quiet\r\n";
     like(scalar <$sock>, qr/^CLIENT_ERROR/, "resp not HD, or EN");
 
@@ -578,7 +717,7 @@ my $sock = $server->sock;
 
 {
     my $k = 'otest';
-    diag "testing mget opaque";
+    note "testing mget opaque";
     print $sock "ms $k 2 T100\r\nra\r\n";
     like(scalar <$sock>, qr/^HD/, "set $k");
 
@@ -587,13 +726,14 @@ my $sock = $server->sock;
 }
 
 {
-    diag "flag and token count errors";
+    note "flag and token count errors";
     print $sock "mg foo m o o o o o o o o o\r\n";
     like(scalar <$sock>, qr/^CLIENT_ERROR invalid flag/, "gone silly with flags");
 }
 
 {
-    diag "pipeline test";
+    note "pipeline test";
+    my $sock = $server->new_sock;
     print $sock "ms foo 2 T100\r\nna\r\n";
     like(scalar <$sock>, qr/^HD/, "set foo");
     print $sock "mg foo s\r\nmg foo s\r\nquit\r\nmg foo s\r\n";
@@ -601,6 +741,34 @@ my $sock = $server->sock;
     like(scalar <$sock>, qr/^HD /, "got resp");
     is(scalar <$sock>, undef, "final get didn't run");
 }
+
+subtest 'md x and I flags' => sub {
+    my $k = 'mdx';
+    print $sock "ms $k 2 T50\r\nmx\r\n";
+    like(scalar <$sock>, qr/^HD/, "set $k");
+
+    my $res = mget($sock, $k, 't v');
+    is($res->{val}, 'mx', 'seed value as expected');
+
+    print $sock "md $k x\r\n";
+    like(scalar <$sock>, qr/^HD/, "mdelete with x");
+
+    $res = mget($sock, $k, 't v');
+    is($res->{val}, '', 'value zeroed out');
+
+    # re-set for x + I
+    print $sock "ms $k 2 T50\r\nmz\r\n";
+    like(scalar <$sock>, qr/^HD/, "set $k");
+
+    $res = mget($sock, $k, 't v');
+    is($res->{val}, 'mz', 'seed value as expected');
+
+    print $sock "md $k x I\r\n";
+    like(scalar <$sock>, qr/^HD/, "mdelete with x and I");
+    $res = mget($sock, $k, 't v');
+    is($res->{val}, '', 'value zeroed out');
+    ok(find_flags($res, 'XW'), "got win and stale flags back");
+};
 
 # TODO: move wait_for_ext into Memcached.pm
 sub wait_for_ext {
@@ -624,7 +792,7 @@ sub wait_for_ext {
 my $ext_path;
 # Do a basic extstore test if enabled.
 if (supports_extstore()) {
-    diag "mget + extstore tests";
+    note "mget + extstore tests";
     $ext_path = "/tmp/extstore.$$";
     my $server = new_memcached("-m 64 -U 0 -o ext_page_size=8,ext_wbuf_size=2,ext_threads=1,ext_io_depth=2,ext_item_size=512,ext_item_age=2,ext_recache_rate=10000,ext_max_frag=0.9,ext_path=$ext_path:64m,slab_automove=0,ext_compact_under=1,no_lru_crawler");
     my $sock = $server->sock;
@@ -760,9 +928,24 @@ sub mget_res {
         $r{size} = $1;
         $r{flags} = $2;
         $r{val} = $3;
-    } elsif ($resp =~ m/^HD ([^\r]+)\r\n/gm) {
+    } elsif ($resp =~ m/^HD\s*([^\r]+)\r\n/gm) {
         $r{flags} = $1;
         $r{hd} = 1;
+    } elsif ($resp =~ m/^EN/gm) {
+        # do nothing?
+    } else {
+        die "Unable to parse mget response: $resp";
+    }
+
+    return \%r;
+}
+
+sub parse_res {
+    my $resp = shift;
+    my %r = ();
+    if ($resp =~ m/^(\w\w)\s*([^\r]+)\r\n/gm) {
+        $r{status} = $1;
+        $r{flags} = $2;
     }
 
     return \%r;
@@ -771,7 +954,6 @@ sub mget_res {
 sub get_flag {
     my $res = shift;
     my $flag = shift;
-    #print STDERR "FLAGS: $res->{flags}\n";
     my @flags = split(/ /, $res->{flags});
     for my $f (@flags) {
         if ($f =~ m/^$flag/) {
@@ -785,7 +967,7 @@ sub find_flags {
     my $flags = shift;
     my @flags = split(//, $flags);
     for my $f (@flags) {
-        return 0 unless get_flag($res, $f);
+        return 0 unless defined get_flag($res, $f);
     }
     return 1;
 }

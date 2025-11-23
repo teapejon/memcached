@@ -3,6 +3,7 @@
 /* fast-enough functions for uriencoding strings. */
 void uriencode_init(void);
 bool uriencode(const char *src, char *dst, const size_t srclen, const size_t dstlen);
+char *uriencode_p(const char *src, char *dst, const size_t srclen);
 
 /*
  * Wrappers around strtoull/strtoll that are safer and easier to
@@ -41,3 +42,8 @@ extern uint64_t ntohll(uint64_t);
  */
 void vperror(const char *fmt, ...)
     __gcc_attribute__ ((format (printf, 1, 2)));
+
+/* Some common timepsec functions.
+ */
+
+void mc_timespec_add(struct timespec *ts1, struct timespec *ts2);

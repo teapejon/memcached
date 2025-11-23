@@ -1,4 +1,4 @@
-#!/usr/bin/perl
+#!/usr/bin/env perl
 
 use strict;
 use warnings;
@@ -17,7 +17,17 @@ if (!supports_extstore()) {
 
 $ext_path = "/tmp/extstore.$$";
 
-my $server = new_memcached("-m 64 -U 0 -o ext_page_size=8,ext_wbuf_size=2,ext_threads=1,ext_io_depth=2,ext_item_size=512,ext_item_age=2,ext_recache_rate=10000,ext_max_frag=0.9,ext_path=$ext_path:64m,slab_automove=0,ext_compact_under=1");
+eval {
+    my $server = new_memcached("-o ext_path=$ext_path:0m");
+};
+ok($@, "failed to start server with zero pages assigned");
+
+eval {
+    my $server = new_memcached("-o ext_path=$ext_path:1GB");
+};
+ok($@, "failed to start server with invalid path size");
+
+my $server = new_memcached("-m 64 -U 0 -o ext_page_size=8,ext_wbuf_size=2,ext_threads=1,ext_io_depth=2,ext_item_size=512,ext_item_age=2,ext_recache_rate=10000,ext_max_frag=0.9,ext_path=$ext_path:64m,slab_automove=0,ext_compact_under=1,ext_max_sleep=100000");
 my $sock = $server->sock;
 
 eval {
@@ -40,6 +50,25 @@ sub wait_for_ext {
             }
         }
         sleep 1 if $sum > $target;
+    }
+}
+
+sub watch_compact {
+    my $watcher = $server->new_sock;
+
+    print $watcher "watch sysevents\n";
+    my $res = <$watcher>;
+    is($res, "OK\r\n", "watcher enabled");
+
+    my $fragcount = 20;
+    while (my $log = <$watcher>) {
+        chomp $log;
+        if ($log =~ m/type=compact_fraginfo/) {
+            $fragcount--;
+        } else {
+            $fragcount = 20;
+        }
+        last if $fragcount < 1;
     }
 }
 
@@ -149,7 +178,8 @@ mem_get_is($sock, "foo", "hi");
         print $sock "delete mfoo$_ noreply\r\n";
     }
 
-    sleep 4;
+    watch_compact();
+
     $stats = mem_stats($sock);
     cmp_ok($stats->{extstore_pages_free}, '>', 0, 'some pages now free');
     cmp_ok($stats->{extstore_compact_rescues}, '>', 0, 'some compaction rescues happened');

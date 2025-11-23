@@ -26,6 +26,7 @@ memcached_SOURCES = memcached.c memcached.h \
                     crawler.c crawler.h \
                     itoa_ljust.c itoa_ljust.h \
                     slab_automove.c slab_automove.h \
+                    slabs_mover.c slabs_mover.h \
                     authfile.c authfile.h \
                     restart.c restart.h \
                     proto_text.c proto_text.h \
@@ -47,12 +48,30 @@ if BUILD_FREEBSD_PRIVS
 memcached_SOURCES += freebsd_priv.c
 endif
 
+if BUILD_DARWIN_PRIVS
+memcached_SOURCES += darwin_priv.c
+endif
+
 if ENABLE_SASL
 memcached_SOURCES += sasl_defs.c
 endif
 
 if ENABLE_PROXY
-memcached_SOURCES += proto_proxy.c proto_proxy.h vendor/mcmc/mcmc.h
+memcached_SOURCES += proto_proxy.c proto_proxy.h vendor/mcmc/mcmc.h \
+					 vendor/mcmc/mcmc.c \
+					 proxy_xxhash.c proxy.h \
+					 proxy_ustats.c \
+					 proxy_ratelim.c \
+					 proxy_jump_hash.c proxy_request.c \
+					 proxy_result.c proxy_inspector.c \
+					 proxy_mutator.c \
+					 proxy_network.c proxy_lua.c \
+					 proxy_luafgen.c \
+					 proxy_config.c proxy_ring_hash.c \
+					 proxy_internal.c \
+					 proxy_tls.c proxy_tls.h \
+					 md5.c md5.h \
+					 vendor/routelib/routelib.h
 endif
 
 if ENABLE_EXTSTORE
@@ -72,6 +91,8 @@ memcached_debug_LDADD = @PROFILER_LDFLAGS@
 memcached_debug_CFLAGS = @PROFILER_FLAGS@
 
 memcached_LDADD =
+memcached_LDFLAGS =
+memcached_debug_LDFLAGS =
 memcached_DEPENDENCIES =
 memcached_debug_DEPENDENCIES =
 CLEANFILES=
@@ -95,8 +116,10 @@ CLEANFILES += memcached_dtrace.o memcached_debug_dtrace.o
 endif
 
 if ENABLE_PROXY
-memcached_LDADD += vendor/lua/src/liblua.a vendor/mcmc/mcmc.o
-memcached_debug_LDADD += vendor/lua/src/liblua.a vendor/mcmc/mcmc.o
+memcached_LDADD += vendor/lua/src/liblua.a
+memcached_debug_LDADD += vendor/lua/src/liblua.a
+memcached_LDFLAGS += -rdynamic
+memcached_debug_LDFLAGS += -rdynamic
 endif
 
 if ENABLE_PROXY_URING
@@ -106,11 +129,17 @@ endif
 
 memcached_debug_CFLAGS += -DMEMCACHED_DEBUG
 
+# build fails on Darwin with const signature replacements.
+if DARWIN
 memcached_dtrace.h: memcached_dtrace.d
 	${DTRACE} -h -s memcached_dtrace.d
-	sed -e 's,void \*,const void \*,g' memcached_dtrace.h | \
-            sed -e 's,char \*,const char \*,g' | tr '\t' ' ' > mmc_dtrace.tmp
+else
+memcached_dtrace.h: memcached_dtrace.d
+	${DTRACE} -h -s memcached_dtrace.d
+	sed -e 's,void \*,const void \*,' memcached_dtrace.h | \
+	sed -e 's,char \*,const char \*,g' | tr '\t' ' ' > mmc_dtrace.tmp
 	mv mmc_dtrace.tmp memcached_dtrace.h
+endif
 
 memcached_dtrace.o: $(memcached_OBJECTS)
 	$(DTRACE) $(DTRACEFLAGS) -G -o memcached_dtrace.o -s ${srcdir}/memcached_dtrace.d $(memcached_OBJECTS)
@@ -122,7 +151,10 @@ memcached_debug_dtrace.o: $(memcached_debug_OBJECTS)
 SUBDIRS = doc
 DIST_DIRS = scripts
 EXTRA_DIST = doc scripts t memcached.spec memcached_dtrace.d version.m4 README.md LICENSE.bipbuffer
-EXTRA_DIST += vendor/Makefile vendor/lua vendor/mcmc
+EXTRA_DIST += vendor/Makefile vendor/lua/doc/* vendor/lua/Makefile vendor/lua/README
+EXTRA_DIST += vendor/lua/src/*.c vendor/lua/src/*.h vendor/lua/src/Makefile
+EXTRA_DIST += vendor/mcmc/LICENSE vendor/mcmc/Makefile vendor/mcmc/README.md vendor/mcmc/*.c vendor/mcmc/*.h
+EXTRA_DIST += vendor/routelib/*.h vendor/routelib/*.lua
 
 if ENABLE_PROXY
 SUBDIRS += vendor
